@@ -50,6 +50,47 @@ def _nearest_index(ival, idelta, size, cdf_last=None):
     return i_near
 
 
+def _get_index_1d_vectorized(cdf, edge):
+    # Vectorized equivalent of Sampler2D._get_index0/_get_index1 (single shared 1D cdf, one edge per sample):
+    # for each edge, the (decremented) index of the first cdf value >= edge, plus the delta/pendent describing
+    # the linear interpolation within the following bin. Same semantics as the scalar per-sample version,
+    # including the ix=0 fallback when edge exceeds every cdf value.
+    n = cdf.size
+    ix = numpy.searchsorted(cdf, edge, side='left')
+    ix = numpy.where(ix >= n, 0, ix)
+    ix = numpy.where(ix > 0, ix - 1, ix)
+    last = ix == (n - 1)
+    ix_next = numpy.minimum(ix + 1, n - 1)
+    pendent = numpy.where(last, 0.0, cdf[ix_next] - cdf[ix])
+    safe_pendent = numpy.where(pendent == 0.0, 1.0, pendent)
+    delta = numpy.where(last | (pendent == 0.0), 0.0, (edge - cdf[ix]) / safe_pendent)
+    return ix, delta, pendent
+
+
+def _get_index_rows_vectorized(cdf_rows, edge):
+    # Same as _get_index_1d_vectorized, but each sample has its own cdf row (cdf_rows shape (n_samples, n_bins),
+    # already gathered per-sample, e.g. a conditional cdf selected by a per-sample index on another axis).
+    m = cdf_rows.shape[1]
+    mask = cdf_rows >= edge[:, numpy.newaxis]
+    ix = mask.argmax(axis=1)  # first True per row; an all-False row yields 0, matching the scalar ix=0 fallback
+    ix = numpy.where(ix > 0, ix - 1, ix)
+    last = ix == (m - 1)
+    ix_next = numpy.minimum(ix + 1, m - 1)
+    rows = numpy.arange(cdf_rows.shape[0])
+    pendent = numpy.where(last, 0.0, cdf_rows[rows, ix_next] - cdf_rows[rows, ix])
+    safe_pendent = numpy.where(pendent == 0.0, 1.0, pendent)
+    delta = numpy.where(last | (pendent == 0.0), 0.0, (edge - cdf_rows[rows, ix]) / safe_pendent)
+    return ix, delta, pendent
+
+
+def _nearest_index_vectorized(ival, idelta, size, cdf_last):
+    # Vectorized equivalent of _nearest_index for an array of (ival, idelta) pairs sharing the same cdf_last.
+    i_near = numpy.minimum(ival + (idelta >= 0.5).astype(ival.dtype), size - 1)
+    i_other = numpy.where(i_near == ival, numpy.minimum(ival + 1, size - 1), ival)
+    use_other = (cdf_last[i_near] == 0) & (cdf_last[i_other] != 0)
+    return numpy.where(use_other, i_other, i_near)
+
+
 class Sampler1D(object):
 
     """
@@ -350,15 +391,12 @@ class Sampler2D(object):
         y1 = numpy.array(random1)
 
         if y0.size > 1:
-            x0_rand_array = numpy.zeros_like(y0)
-            x1_rand_array = numpy.zeros_like(y1)
+            ival, idelta, _ = _get_index_1d_vectorized(self._cdf1, y0)
+            x0_rand_array = self._pdf_x0[ival] + idelta * (self._pdf_x0[1] - self._pdf_x0[0])
 
-            for i,cdf_rand0 in enumerate(y0):
-                ival,idelta,pendent = self._get_index0(cdf_rand0)
-                x0_rand_array[i] = self._pdf_x0[ival] + idelta*(self._pdf_x0[1]-self._pdf_x0[0])
-                ival1,idelta1,pendent1 = self._get_index1(y1[i],_nearest_index(ival,idelta,self._pdf_x0.size,
-                                                                               self._cdf2[:, -1]))
-                x1_rand_array[i] = self._pdf_x1[ival1] + idelta1*(self._pdf_x1[1]-self._pdf_x1[0])
+            i0 = _nearest_index_vectorized(ival, idelta, self._pdf_x0.size, self._cdf2[:, -1])
+            ival1, idelta1, _ = _get_index_rows_vectorized(self._cdf2[i0, :], y1)
+            x1_rand_array = self._pdf_x1[ival1] + idelta1 * (self._pdf_x1[1] - self._pdf_x1[0])
             return x0_rand_array, x1_rand_array
         else:
             pass # TODO make scalar case
@@ -389,18 +427,17 @@ class Sampler2D(object):
         y11 = numpy.array(random11)
 
         if y0.size > 1:
-            x0_rand_array = numpy.zeros_like(y0)
-            x10_rand_array = numpy.zeros_like(y10)
-            x11_rand_array = numpy.zeros_like(y11)
+            ival, idelta, _ = _get_index_1d_vectorized(self._cdf1, y0)
+            x0_rand_array = self._pdf_x0[ival] + idelta * (self._pdf_x0[1] - self._pdf_x0[0])
 
-            for i,cdf_rand0 in enumerate(y0):
-                ival, idelta, pendent = self._get_index0(cdf_rand0)
-                x0_rand_array[i] = self._pdf_x0[ival] + idelta*(self._pdf_x0[1]-self._pdf_x0[0])
-                i0 = _nearest_index(ival, idelta, self._pdf_x0.size, self._cdf2[:, -1])
-                ival10, idelta10, pendent10 = self._get_index1(y10[i], i0)
-                x10_rand_array[i] = self._pdf_x1[ival10] + idelta10 * (self._pdf_x1[1] - self._pdf_x1[0])
-                ival11, idelta11, pendent11 = self._get_index1(y11[i], i0)
-                x11_rand_array[i] = self._pdf_x1[ival11] + idelta11 * (self._pdf_x1[1] - self._pdf_x1[0])
+            i0 = _nearest_index_vectorized(ival, idelta, self._pdf_x0.size, self._cdf2[:, -1])
+            cdf2_rows = self._cdf2[i0, :]
+
+            ival10, idelta10, _ = _get_index_rows_vectorized(cdf2_rows, y10)
+            x10_rand_array = self._pdf_x1[ival10] + idelta10 * (self._pdf_x1[1] - self._pdf_x1[0])
+
+            ival11, idelta11, _ = _get_index_rows_vectorized(cdf2_rows, y11)
+            x11_rand_array = self._pdf_x1[ival11] + idelta11 * (self._pdf_x1[1] - self._pdf_x1[0])
             return x0_rand_array, x10_rand_array, x11_rand_array
         else:
             pass # TODO make scalar case
