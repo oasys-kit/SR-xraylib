@@ -2,7 +2,8 @@
 Conversion utilities from NumPy arrays to SRW format (deprecated).
 """
 import numpy
-from oasys_srw.srwlib import *
+try:    from oasys_srw.srwlib import *
+except: from srwpy.srwlib import *
 import numpy as np
 from srxraylib import deprecated
 

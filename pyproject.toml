@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "srxraylib"
-version = "1.0.71"
+version = "1.0.72"
 description = "Synchrotron Radiation X-ray library"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -39,6 +39,7 @@ dependencies = [
     "setuptools",
     "numpy",
     "scipy",
+    "numba"
 ]
 
 [project.urls]
